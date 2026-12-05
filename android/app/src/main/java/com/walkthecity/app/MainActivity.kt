@@ -1,5 +1,8 @@
 package com.walkthecity.app
 
+import com.walkthecity.app.data.cities.CityCatalog
+import com.walkthecity.app.data.cities.City
+
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -38,6 +41,7 @@ import com.walkthecity.app.data.places.Place
 import com.walkthecity.app.data.places.PlaceCategory
 import com.walkthecity.app.data.places.WalkingRoute
 import com.walkthecity.app.data.places.WalkingRouteRepository
+import com.walkthecity.app.data.places.OfflineWalkingGraphRepository
 import com.walkthecity.app.data.places.SavedPlacesStore
 import com.walkthecity.app.data.places.NearbyPlacesCache
 import kotlinx.coroutines.launch
@@ -69,23 +73,50 @@ private fun hasValidatedInternet(context: Context): Boolean {
 }
 
 private const val MAP_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
-private val KOZANI_CENTER = LatLng(40.3006, 21.7889)
+private val DEFAULT_CITY = CityCatalog.KOZANI
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         MapLibre.getInstance(applicationContext)
+        val cityPreferences = getSharedPreferences(
+            "walk_the_city_settings",
+            Context.MODE_PRIVATE
+        )
+
         setContent {
+            var selectedCityId by remember {
+                mutableStateOf(
+                    cityPreferences.getString("selected_city_id", DEFAULT_CITY.id)
+                        ?: DEFAULT_CITY.id
+                )
+            }
+
+            val selectedCity = CityCatalog.findById(selectedCityId) ?: DEFAULT_CITY
+
             MaterialTheme {
-                KozaniMapScreen()
+                CityMapScreen(
+                    city = selectedCity,
+                    onCitySelected = { city ->
+                        selectedCityId = city.id
+                        cityPreferences.edit()
+                            .putString("selected_city_id", city.id)
+                            .apply()
+                    }
+                )
             }
         }
     }
 }
 
 @Composable
-fun KozaniMapScreen() {
+fun CityMapScreen(
+    city: City,
+    onCitySelected: (City) -> Unit
+) {
     val context = LocalContext.current
+    var cityMenuExpanded by remember { mutableStateOf(false) }
+
     var isOnline by remember {
         mutableStateOf(hasValidatedInternet(context))
     }
@@ -140,11 +171,19 @@ fun KozaniMapScreen() {
     val scope = rememberCoroutineScope()
     val repository = remember { OverpassPlacesRepository() }
     val routeRepository = remember { WalkingRouteRepository() }
-    val savedStore = remember { SavedPlacesStore(context.applicationContext) }
-    val nearbyCache = remember {
-        NearbyPlacesCache(context.applicationContext)
+    val offlineGraphRepository = remember(city.id) {
+        OfflineWalkingGraphRepository(context.applicationContext, city)
     }
-    val initialNearbyCache = remember {
+    var offlineGraphAvailable by remember(city.id) {
+        mutableStateOf(offlineGraphRepository.isGraphAvailable())
+    }
+    var offlineGraphDownloading by remember { mutableStateOf(false) }
+    var offlineGraphStatus by remember { mutableStateOf("") }
+    val savedStore = remember { SavedPlacesStore(context.applicationContext) }
+    val nearbyCache = remember(city.id) {
+        NearbyPlacesCache(context.applicationContext, city.id)
+    }
+    val initialNearbyCache = remember(city.id) {
         nearbyCache.load()
     }
 
@@ -153,11 +192,11 @@ fun KozaniMapScreen() {
     var currentMarker by remember { mutableStateOf<Marker?>(null) }
     val placeMarkers = remember { mutableListOf<Marker>() }
     var routeLine by remember { mutableStateOf<Polyline?>(null) }
-    var activeRoute by remember { mutableStateOf<WalkingRoute?>(null) }
-    var routingPlaceId by remember { mutableStateOf<String?>(null) }
-    var selectedDestination by remember { mutableStateOf<Place?>(null) }
-    var navigationActive by remember { mutableStateOf(false) }
-    var remainingDistanceMeters by remember { mutableStateOf(0.0) }
+    var activeRoute by remember(city.id) { mutableStateOf<WalkingRoute?>(null) }
+    var routingPlaceId by remember(city.id) { mutableStateOf<String?>(null) }
+    var selectedDestination by remember(city.id) { mutableStateOf<Place?>(null) }
+    var navigationActive by remember(city.id) { mutableStateOf(false) }
+    var remainingDistanceMeters by remember(city.id) { mutableStateOf(0.0) }
     var navigationStatus by remember { mutableStateOf(tr("Route ready", "Η διαδρομή είναι έτοιμη")) }
     var isRerouting by remember { mutableStateOf(false) }
     var routeProgressIndex by remember { mutableIntStateOf(0) }
@@ -177,27 +216,42 @@ fun KozaniMapScreen() {
         )
     }
 
-    var selectedCategory by remember {
+    var selectedCategory by remember(city.id) {
         mutableStateOf(initialNearbyCache?.category ?: PlaceCategory.FOOD)
     }
-    var selectedRadiusMeters by remember {
+    var selectedRadiusMeters by remember(city.id) {
         mutableIntStateOf(initialNearbyCache?.radiusMeters ?: 1500)
     }
-    var places by remember {
+    var places by remember(city.id) {
         mutableStateOf(initialNearbyCache?.places ?: emptyList())
     }
-    var nearbySavedAtMillis by remember {
+    var nearbySavedAtMillis by remember(city.id) {
         mutableStateOf<Long?>(initialNearbyCache?.savedAtMillis)
     }
     var savedPlaces by remember { mutableStateOf(savedStore.load()) }
     var showingSaved by remember { mutableStateOf(false) }
-    var placeSearchQuery by remember { mutableStateOf("") }
-    var accessibleOnly by remember { mutableStateOf(false) }
-    var openNowOnly by remember { mutableStateOf(false) }
-    var selectedPlace by remember { mutableStateOf<Place?>(null) }
+    var placeSearchQuery by remember(city.id) { mutableStateOf("") }
+    var accessibleOnly by remember(city.id) { mutableStateOf(false) }
+    var openNowOnly by remember(city.id) { mutableStateOf(false) }
+    var selectedPlace by remember(city.id) { mutableStateOf<Place?>(null) }
     var isSearching by remember { mutableStateOf(false) }
-    var automaticRefreshAttempted by remember { mutableStateOf(false) }
-    var searchError by remember { mutableStateOf<String?>(null) }
+    var automaticRefreshAttempted by remember(city.id) { mutableStateOf(false) }
+    var searchError by remember(city.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(city.id) {
+        placeMarkers.forEach { it.remove() }
+        placeMarkers.clear()
+        routeLine?.remove()
+        routeLine = null
+        activeRoute = null
+        routingPlaceId = null
+        selectedDestination = null
+        navigationActive = false
+        remainingDistanceMeters = 0.0
+        selectedPlace = null
+        isSearching = false
+        searchError = null
+    }
 
     val offlineManager = remember {
         OfflineManager.getInstance(context.applicationContext)
@@ -255,12 +309,21 @@ fun KozaniMapScreen() {
                 loadedMap.setStyle(Style.Builder().fromUri(MAP_STYLE_URL)) {
                     loadedMap.cameraPosition =
                         org.maplibre.android.camera.CameraPosition.Builder()
-                            .target(KOZANI_CENTER)
-                            .zoom(14.0)
+                            .target(LatLng(city.centerLatitude, city.centerLongitude))
+                            .zoom(city.defaultZoom)
                             .build()
                 }
             }
         }
+    }
+
+    LaunchedEffect(city.id, map) {
+        map?.animateCamera(
+            org.maplibre.android.camera.CameraUpdateFactory.newLatLngZoom(
+                LatLng(city.centerLatitude, city.centerLongitude),
+                city.defaultZoom
+            )
+        )
     }
 
     DisposableEffect(mapView, lifecycleOwner) {
@@ -358,14 +421,6 @@ fun KozaniMapScreen() {
     }
 
     fun requestWalkingRoute(place: Place) {
-        if (!isOnline) {
-            searchError = tr(
-                "Internet connection required to calculate a walking route. Cached places remain available.",
-                "Απαιτείται σύνδεση στο διαδίκτυο για τον υπολογισμό πεζής διαδρομής. Τα αποθηκευμένα σημεία παραμένουν διαθέσιμα."
-            )
-            return
-        }
-
         val origin = latestLocation
         if (origin == null) {
             searchError = tr("Waiting for a GPS fix before requesting directions.", "Αναμονή για σήμα GPS πριν από την αναζήτηση διαδρομής.")
@@ -375,29 +430,41 @@ fun KozaniMapScreen() {
         scope.launch {
             routingPlaceId = place.id
             searchError = null
-            activeRoute = null
-            routeLine?.let { map?.removePolyline(it) }
-            routeLine = null
 
             try {
-                val route = routeRepository.getWalkingRoute(
-                    origin.latitude,
-                    origin.longitude,
-                    place.latitude,
-                    place.longitude
-                )
+                val route = if (isOnline) {
+                    routeRepository.getWalkingRoute(
+                        origin.latitude,
+                        origin.longitude,
+                        place.latitude,
+                        place.longitude
+                    )
+                } else {
+                    offlineGraphRepository.getWalkingRoute(
+                        origin.latitude,
+                        origin.longitude,
+                        place.latitude,
+                        place.longitude
+                    )
+                }
 
                 val points = route.coordinates.map { (lat, lon) ->
                     LatLng(lat, lon)
                 }
 
-                routeLine = map?.addPolyline(
+                if (points.size < 2) {
+                    throw IllegalStateException("The calculated route contains insufficient coordinates.")
+                }
+
+                val replacementLine = map?.addPolyline(
                     PolylineOptions()
                         .addAll(points)
                         .color(Color.rgb(25, 110, 220))
                         .width(6f)
                 )
 
+                routeLine?.let { map?.removePolyline(it) }
+                routeLine = replacementLine
                 activeRoute = route
                 routeProgressIndex = 0
                 offRouteFixCount = 0
@@ -482,7 +549,7 @@ fun KozaniMapScreen() {
         it.latitude to it.longitude
     } ?: map?.cameraPosition?.target?.let {
         it.latitude to it.longitude
-    } ?: (KOZANI_CENTER.latitude to KOZANI_CENTER.longitude)
+    } ?: (city.centerLatitude to city.centerLongitude)
 
     val filteredPlaces = displayedPlaces.filter { place ->
         val query = placeSearchQuery.trim()
@@ -632,12 +699,21 @@ fun KozaniMapScreen() {
 
             scope.launch {
                 try {
-                    val updatedRoute = routeRepository.getWalkingRoute(
-                        location.latitude,
-                        location.longitude,
-                        destination.latitude,
-                        destination.longitude
-                    )
+                    val updatedRoute = if (isOnline) {
+                        routeRepository.getWalkingRoute(
+                            location.latitude,
+                            location.longitude,
+                            destination.latitude,
+                            destination.longitude
+                        )
+                    } else {
+                        offlineGraphRepository.getWalkingRoute(
+                            location.latitude,
+                            location.longitude,
+                            destination.latitude,
+                            destination.longitude
+                        )
+                    }
 
                     val updatedPoints = updatedRoute.coordinates.map { (lat, lon) ->
                         LatLng(lat, lon)
@@ -689,7 +765,7 @@ fun KozaniMapScreen() {
         val searchCenter = if (useLatestLocation) {
             gpsCenter ?: return
         } else {
-            map?.cameraPosition?.target ?: gpsCenter ?: KOZANI_CENTER
+            map?.cameraPosition?.target ?: gpsCenter ?: LatLng(city.centerLatitude, city.centerLongitude)
         }
 
         // Set this before launching so rapid taps cannot start duplicate requests.
@@ -749,8 +825,8 @@ fun KozaniMapScreen() {
                         offlineActiveRegionId = null
                     }
                     offlineMapStatus = tr(
-                        "Kozani offline map download complete.",
-                        "Η λήψη του offline χάρτη Κοζάνης ολοκληρώθηκε."
+                        "${city.name} offline map download complete.",
+                        "Η λήψη του offline χάρτη ${city.localizedName} ολοκληρώθηκε."
                     )
                 } else {
                     offlineActiveRegionId = region.id
@@ -835,7 +911,7 @@ fun KozaniMapScreen() {
         })
     }
 
-    fun downloadKozaniOfflineMap() {
+    fun downloadCityOfflineMap() {
         if (!isOnline) {
             offlineMapStatus = tr(
                 "Connect to the internet before downloading the map.",
@@ -845,45 +921,46 @@ fun KozaniMapScreen() {
         }
 
         if (offlineRegions.any {
-                String(it.metadata, Charsets.UTF_8) == "walk-the-city-kozani-v1"
+                String(it.metadata, Charsets.UTF_8) == city.offlinePackageId
             }
         ) {
             offlineMapStatus = tr(
-                "The Kozani offline map is already saved.",
-                "Ο offline χάρτης της Κοζάνης είναι ήδη αποθηκευμένος."
+                "The ${city.name} offline map is already saved.",
+                "Ο offline χάρτης ${city.localizedName} είναι ήδη αποθηκευμένος."
             )
             return
         }
 
         offlineMapStatus = tr(
-            "Preparing Kozani offline map…",
-            "Προετοιμασία offline χάρτη Κοζάνης…"
+            "Preparing ${city.name} offline map…",
+            "Προετοιμασία offline χάρτη ${city.localizedName}…"
         )
 
+        val cityBounds = city.bounds
         val bounds = org.maplibre.android.geometry.LatLngBounds.Builder()
-            .include(LatLng(40.27, 21.75))
-            .include(LatLng(40.33, 21.83))
+            .include(LatLng(cityBounds.south, cityBounds.west))
+            .include(LatLng(cityBounds.north, cityBounds.east))
             .build()
 
         val definition = OfflineTilePyramidRegionDefinition(
             MAP_STYLE_URL,
             bounds,
-            11.0,
-            16.0,
+            city.minimumZoom,
+            city.maximumZoom,
             1f
         )
 
         offlineManager.createOfflineRegion(
             definition,
-            "walk-the-city-kozani-v1".toByteArray(Charsets.UTF_8),
+            city.offlinePackageId.toByteArray(Charsets.UTF_8),
             object : OfflineManager.CreateOfflineRegionCallback {
                 override fun onCreate(region: OfflineRegion) {
                     offlineRegions = offlineRegions + region
                     observeOfflineRegion(region)
                     offlineMapDownloading = true
                     offlineMapStatus = tr(
-                        "Kozani map download started.",
-                        "Ξεκίνησε η λήψη του χάρτη Κοζάνης."
+                        "${city.name} map download started.",
+                        "Ξεκίνησε η λήψη του χάρτη ${city.localizedName}."
                     )
                     region.setDownloadState(OfflineRegion.STATE_ACTIVE)
                 }
@@ -988,6 +1065,41 @@ fun KozaniMapScreen() {
                     tr("Discover your city", "Ανακάλυψε την πόλη σου"),
                     style = MaterialTheme.typography.bodyMedium
                 )
+
+                Box {
+                    OutlinedButton(
+                        onClick = { cityMenuExpanded = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            tr(
+                                "City: ${city.name}, ${city.country}",
+                                "Πόλη: ${city.localizedName}, ${if (city.countryCode == "GR") "Ελλάδα" else city.country}"
+                            )
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = cityMenuExpanded,
+                        onDismissRequest = { cityMenuExpanded = false }
+                    ) {
+                        CityCatalog.ALL.forEach { availableCity ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "${availableCity.localizedName} • ${availableCity.country}"
+                                    )
+                                },
+                                onClick = {
+                                    cityMenuExpanded = false
+                                    if (availableCity.id != city.id) {
+                                        onCitySelected(availableCity)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1132,7 +1244,7 @@ fun KozaniMapScreen() {
                 verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 Text(
-                    tr("Kozani, Greece", "Κοζάνη, Ελλάδα"),
+                    tr("${city.name}, ${city.country}", "${city.localizedName}, ${if (city.countryCode == "GR") "Ελλάδα" else city.country}"),
                     style = MaterialTheme.typography.titleMedium
                 )
 
@@ -1228,11 +1340,90 @@ fun KozaniMapScreen() {
                             ) {
                                 Text(
                                     tr(
-                                        "Download the Kozani map for use without internet. The download covers the city area at zoom levels 11–16. Wi-Fi is recommended; storage use varies.",
-                                        "Κατέβασε τον χάρτη της Κοζάνης για χρήση χωρίς internet. Καλύπτει την περιοχή της πόλης σε επίπεδα zoom 11–16. Συνιστάται Wi-Fi· ο απαιτούμενος χώρος αποθήκευσης διαφέρει."
+                                        "Download the ${city.name} map for use without internet. The download covers the city area at zoom levels ${city.minimumZoom.toInt()}–${city.maximumZoom.toInt()}. Wi-Fi is recommended; storage use varies.",
+                                        "Κατέβασε τον χάρτη ${city.localizedName} για χρήση χωρίς internet. Καλύπτει την περιοχή της πόλης σε επίπεδα zoom ${city.minimumZoom.toInt()}–${city.maximumZoom.toInt()}. Συνιστάται Wi-Fi· ο απαιτούμενος χώρος αποθήκευσης διαφέρει."
                                     ),
                                     style = MaterialTheme.typography.bodySmall
                                 )
+
+                                Divider()
+
+                                Text(
+                                    tr(
+                                        "Offline pedestrian routing",
+                                        "Offline πεζή πλοήγηση"
+                                    ),
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+
+                                Text(
+                                    if (offlineGraphAvailable) {
+                                        tr(
+                                            "${city.name} pedestrian network is saved on this device. Routes can be calculated without internet.",
+                                            "Το πεζοπορικό δίκτυο ${city.localizedName} είναι αποθηκευμένο στη συσκευή. Οι διαδρομές υπολογίζονται χωρίς internet."
+                                        )
+                                    } else {
+                                        tr(
+                                            "Download the pedestrian network separately from map tiles. It is required for offline route calculation.",
+                                            "Κατέβασε το πεζοπορικό δίκτυο ξεχωριστά από τα πλακίδια χάρτη. Είναι απαραίτητο για offline υπολογισμό διαδρομών."
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+
+                                if (offlineGraphDownloading) {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+
+                                if (offlineGraphStatus.isNotBlank()) {
+                                    Text(
+                                        offlineGraphStatus,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+
+                                Button(
+                                    onClick = {
+                                        if (isOnline && !offlineGraphDownloading) {
+                                            offlineGraphDownloading = true
+                                            offlineGraphStatus = tr(
+                                                "Downloading ${city.name} pedestrian network…",
+                                                "Λήψη πεζοπορικού δικτύου ${city.localizedName}…"
+                                            )
+                                            scope.launch {
+                                                try {
+                                                    val count = offlineGraphRepository.downloadGraph()
+                                                    offlineGraphAvailable =
+                                                        offlineGraphRepository.isGraphAvailable()
+                                                    offlineGraphStatus = tr(
+                                                        "Offline pedestrian network saved: $count map nodes.",
+                                                        "Το offline πεζοπορικό δίκτυο αποθηκεύτηκε: $count κόμβοι χάρτη."
+                                                    )
+                                                } catch (error: Exception) {
+                                                    offlineGraphStatus = error.message
+                                                        ?: tr(
+                                                            "Could not download pedestrian network.",
+                                                            "Δεν ήταν δυνατή η λήψη του πεζοπορικού δικτύου."
+                                                        )
+                                                } finally {
+                                                    offlineGraphDownloading = false
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = isOnline && !offlineGraphDownloading,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        if (offlineGraphAvailable) {
+                                            tr("Update pedestrian network", "Ενημέρωση πεζοπορικού δικτύου")
+                                        } else {
+                                            tr("Download pedestrian network", "Λήψη πεζοπορικού δικτύου")
+                                        }
+                                    )
+                                }
 
                                 if (offlineMapDownloading) {
                                     LinearProgressIndicator(
@@ -1271,7 +1462,7 @@ fun KozaniMapScreen() {
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Text(
-                                            tr("Kozani map • ${region.id}", "Χάρτης Κοζάνης • ${region.id}"),
+                                            tr("${city.name} map • ${region.id}", "Χάρτης ${city.localizedName} • ${region.id}"),
                                             style = MaterialTheme.typography.bodyMedium
                                         )
 
@@ -1332,15 +1523,15 @@ fun KozaniMapScreen() {
                                 }
 
                                 Button(
-                                    onClick = { downloadKozaniOfflineMap() },
+                                    onClick = { downloadCityOfflineMap() },
                                     enabled = isOnline && !offlineMapDownloading &&
                                         offlineRegions.none {
-                                            String(it.metadata, Charsets.UTF_8) == "walk-the-city-kozani-v1"
+                                            String(it.metadata, Charsets.UTF_8) == city.offlinePackageId
                                         },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(
-                                        tr("Download Kozani map", "Λήψη χάρτη Κοζάνης")
+                                        tr("Download ${city.name} map", "Λήψη χάρτη ${city.localizedName}")
                                     )
                                 }
                             }

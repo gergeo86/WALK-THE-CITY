@@ -13,7 +13,17 @@ data class CachedNearbyPlaces(
     val savedAtMillis: Long
 )
 
-class NearbyPlacesCache(context: Context) {
+class NearbyPlacesCache(
+    context: Context,
+    private val cityId: String
+) {
+    init {
+        require(cityId.matches(Regex("[a-z0-9-]+"))) {
+            "Invalid city ID"
+        }
+    }
+
+    private val storageKey = "cache_$cityId"
     private val preferences = context.getSharedPreferences(
         "walk_the_city_nearby_cache",
         Context.MODE_PRIVATE
@@ -21,9 +31,21 @@ class NearbyPlacesCache(context: Context) {
 
     fun load(): CachedNearbyPlaces? {
         return runCatching {
-            val root = JSONObject(
-                preferences.getString("cache", null) ?: return null
-            )
+            val scopedJson = preferences.getString(storageKey, null)
+            val isLegacyKozaniCache = scopedJson == null && cityId == "kozani"
+            val rawJson = scopedJson
+                ?: if (isLegacyKozaniCache) preferences.getString("cache", null) else null
+                ?: return null
+
+            val root = JSONObject(rawJson)
+            val storedCityId = root.optString("cityId")
+
+            if (storedCityId.isNotBlank() && storedCityId != cityId) {
+                return null
+            }
+            if (storedCityId.isBlank() && !isLegacyKozaniCache) {
+                return null
+            }
 
             val category = PlaceCategory.values().firstOrNull {
                 it.name == root.optString("category")
@@ -73,6 +95,14 @@ class NearbyPlacesCache(context: Context) {
                 ) {
                     places.add(place)
                 }
+            }
+
+            if (isLegacyKozaniCache) {
+                root.put("cityId", cityId)
+                preferences.edit()
+                    .putString(storageKey, root.toString())
+                    .remove("cache")
+                    .apply()
             }
 
             CachedNearbyPlaces(
@@ -125,6 +155,7 @@ class NearbyPlacesCache(context: Context) {
             }
 
             val root = JSONObject().apply {
+                put("cityId", cityId)
                 put("category", category.name)
                 put("radiusMeters", radiusMeters)
                 put("latitude", latitude)
@@ -140,6 +171,6 @@ class NearbyPlacesCache(context: Context) {
     }
 
     fun clear() {
-        preferences.edit().remove("cache").apply()
+        preferences.edit().remove(storageKey).apply()
     }
 }
